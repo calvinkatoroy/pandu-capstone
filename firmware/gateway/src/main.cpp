@@ -29,7 +29,8 @@ constexpr uint32_t DUP_WINDOW_MS  = 60000;        // paket ulang (vest_id, seq) 
 constexpr int      UPLOAD_BATCH   = 20;           // maks event per POST (server menerima <= 100)
 constexpr uint32_t RETRY_MS       = 30000;        // jeda setelah unggah gagal
 constexpr size_t   RAM_QUEUE_MAX  = 64;           // antrean cadangan di RAM bila SD tidak ada (hilang saat mati)
-const char *QFILE = "/queue.jsonl", *QOFF = "/queue.off", *CSVFILE = "/pandu_v2.csv", *DEADFILE = "/deadletter.jsonl";
+const char *QDIR = "/Pandu";   // semua berkas Gateway di kartu SD ada di folder ini
+const char *QFILE = "/Pandu/queue.jsonl", *QOFF = "/Pandu/queue.off", *CSVFILE = "/Pandu/pandu_v2.csv", *DEADFILE = "/Pandu/deadletter.jsonl";
 constexpr size_t   RAM_DEAD_MAX   = 16;           // dead-letter di RAM bila SD tidak ada
 
 // Batas yang sama dengan validateEvent di server (supabase/functions/_shared/stage.ts). Untuk event ALARM, nilai di luar batas
@@ -142,6 +143,7 @@ void qPush(const String &line) {
 
 bool qPending() {
   if (!sdOk) return !ramQ.empty();
+  if (!SD.exists(QFILE)) return false;   // tanpa ini pustaka SD mencetak error tiap 0,5 s selagi antrean kosong
   File f = SD.open(QFILE, FILE_READ);
   if (!f) return false;
   bool p = f.size() > qOff;
@@ -201,7 +203,7 @@ bool upload() {
   // ponytail: setInsecure() tidak memverifikasi sertifikat server. Untuk produksi: pasang CA root (setCACert) agar device key tidak bisa disadap MITM.
   WiFiClientSecure client; client.setInsecure();
   WiFiClient plainClient;                                       // http:// hanya untuk uji LAN (Supabase lokal); produksi wajib https
-  HTTPClient http; http.setTimeout(8000);
+  HTTPClient http; http.setTimeout(20000);   // handshake TLS di ESP32 bisa lebih dari 8 s
   bool plain = strncmp(INGEST_URL, "http://", 7) == 0;
   if (!(plain ? http.begin(plainClient, INGEST_URL) : http.begin(client, INGEST_URL))) return false;
   http.addHeader("Content-Type", "application/json");
@@ -210,6 +212,7 @@ bool upload() {
   String resp = code > 0 ? http.getString() : String();
   http.end();
   Serial.printf("{\"upload\":{\"events\":%d,\"http\":%d,\"resp\":%s}}\n", n, code, resp.length() ? resp.c_str() : "null");
+  if (code < 0) Serial.printf("{\"upload_error\":\"%s\",\"wifi\":%d,\"synced\":%d}\n", HTTPClient::errorToString(code).c_str(), WiFi.status() == WL_CONNECTED, timeSynced());
   if (code != 200) return false;   // 401/422/429/5xx atau tanpa jaringan: antrean tetap, coba lagi nanti
   // Event yang ditolak validasi tetap dihapus dari antrean (agar tidak macet), TAPI yang bertipe alarm disimpan ke dead-letter dulu (K1).
   for (int bi = 0; bi < good; bi++) {
@@ -263,9 +266,12 @@ void setup() {
   sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
   sdOk = SD.begin(PIN_SD_CS, sdSpi);
   if (sdOk) {
+    if (!SD.exists(QDIR) && !SD.mkdir(QDIR)) { sdOk = false; Serial.println("{\"warning\":\"gagal membuat folder /Pandu di SD\"}"); }
+  }
+  if (sdOk) {
     File f = SD.open(CSVFILE, FILE_APPEND);
     if (f) { if (f.size() == 0) f.println("ms,utc,vest,seq,type,lat,lon,bat_mv,helm,pos_age_s,rssi,snr"); f.close(); }
-    File o = SD.open(QOFF, FILE_READ);
+    File o = SD.exists(QOFF) ? SD.open(QOFF, FILE_READ) : File();
     if (o) { qOff = o.parseInt(); o.close(); }
   }
   if (NET_ENABLED) {
